@@ -65,8 +65,13 @@ def cluster_movies(movies, ratings, min_ratings, clusters, rating_weight, distan
     return genres, groups
 
 
-def build_graph(movies, ratings, min_common, max_neighbors):
+def build_graph(movies, ratings, min_common, max_neighbors, source_ids=None):
     movie_index = {movie["id"]: index for index, movie in enumerate(movies)}
+    sources = range(len(movies)) if source_ids is None else [
+        index for movie_id, index in movie_index.items() if movie_id in source_ids
+    ]
+    if not sources:
+        return {}
     users = {user: index for index, user in enumerate(sorted({row["userId"] for row in ratings}))}
     pairs = sorted({
         (users[row["userId"]], movie_index[int(row["movieId"])])
@@ -77,11 +82,13 @@ def build_graph(movies, ratings, min_common, max_neighbors):
         (np.ones(len(pairs), dtype=np.int32), (user_rows, movie_columns)),
         shape=(len(users), len(movies)),
     )
-    overlap = (likes.T @ likes).tocsr()
-    fans = overlap.diagonal()
+    source_likes = likes if source_ids is None else likes[:, sources]
+    overlap = (source_likes.T @ likes).tocsr()
+    fans = likes.getnnz(axis=0)
     graph = {}
-    for source, movie in enumerate(movies):
-        start, stop = overlap.indptr[source:source + 2]
+    for row_index, source in enumerate(sources):
+        movie = movies[source]
+        start, stop = overlap.indptr[row_index:row_index + 2]
         neighbors = []
         for target, common in zip(overlap.indices[start:stop], overlap.data[start:stop]):
             if target == source or common < min_common:
