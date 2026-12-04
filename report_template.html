@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MovieLens — кластеры и связи</title>
+<style>
+:root{color-scheme:light;--ink:#172a2c;--soft:#516465;--line:#d6e0df;--teal:#086c67;--surface:#fff}
+*{box-sizing:border-box}body{margin:0;background:#f0f5f4;color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1180px;margin:auto;padding:36px 20px 60px}h1{font-size:clamp(2rem,4vw,3rem);line-height:1.08;margin:0}h2{margin:0 0 10px}p{margin:8px 0;color:var(--soft)}
+section{padding:24px;margin-top:24px;background:var(--surface);border:1px solid var(--line);border-radius:16px}
+.scroll{overflow:auto}.cluster-scroll{max-height:58vh}table{width:100%;border-collapse:separate;border-spacing:0;font-variant-numeric:tabular-nums}th,td{text-align:left;padding:7px;border-bottom:1px solid var(--line);white-space:nowrap}th{font-size:.84rem}.cluster-scroll th{position:sticky;top:0;background:var(--surface);z-index:1}td.heat{text-align:right;font-size:.81rem}
+button,select,input{font:inherit;color:inherit;background:#fff;border:1px solid #8da2a0;border-radius:6px;padding:5px 9px}
+button{cursor:pointer}button[aria-pressed=true]{background:var(--teal);color:white}select,input{max-width:100%}select{width:32rem}
+.controls{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0}.controls label{display:grid;gap:3px}
+.graph{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);align-items:center;gap:18px}
+#neighbors td:first-child{white-space:normal}
+#neighbors button{text-align:left}
+svg{width:100%;height:auto;max-height:430px}svg text{font:600 16px system-ui;pointer-events:none}
+@media(max-width:740px){section{padding:14px}.graph{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>MovieLens</h1><p id="method"></p></header>
+<section>
+  <h2>Кластеры фильмов</h2>
+  <p id="cluster-details"></p>
+  <p>Цвет и число показывают долю жанра внутри кластера. Нажми на название группы, чтобы выбрать фильм из неё.</p>
+  <div class="controls"><label><span><input id="show-small" type="checkbox"> Показать группы меньше 10 фильмов</span></label></div>
+  <div class="scroll cluster-scroll"><table id="clusters"></table></div>
+</section>
+<section>
+  <h2>Граф совместных симпатий</h2>
+  <p>Выбери фильм. Толщина линии показывает долю его поклонников, высоко оценивших соседний фильм.</p>
+  <div class="controls">
+    <label>Поиск по названию <input id="query" type="search" placeholder="Например, Toy Story"></label>
+    <label>Фильм <select id="movie"></select></label>
+    <button id="reset" type="button" aria-pressed="true">Все кластеры</button>
+  </div>
+  <p id="selection" aria-live="polite"></p>
+  <div class="graph">
+    <svg id="network" viewBox="0 0 560 365" role="img" aria-label="Граф соседей выбранного фильма"></svg>
+    <div class="scroll"><table id="neighbors"></table></div>
+  </div>
+</section>
+</main>
+<script id="data" type="application/json">__MOVIELENS_DATA__</script>
+<script>
+const data = JSON.parse(document.getElementById("data").textContent);
+const byId = new Map(data.movies.map(movie => [movie.id, movie]));
+const sortedMovies = [...data.movies].sort((a,b) => b.count - a.count || a.title.localeCompare(b.title));
+const eligible = data.groups.reduce((sum, group) => sum + group.count, 0);
+const percent = value => new Intl.NumberFormat("ru", {style:"percent", maximumFractionDigits:1}).format(value);
+const fmt = value => new Intl.NumberFormat("ru").format(value);
+const colors = ["#086c67","#9e4929","#445b9a","#80622b","#73752a","#86507f","#287e9d","#6c5348"];
+const color = id => id === null ? "#606b6b" : colors[(id - 1) % colors.length];
+const get = id => document.getElementById(id);
+let cluster = null;
+get("method").textContent = `${fmt(eligible)} из ${fmt(data.movies.length)} фильмов в ${data.groups.length} кластерах · от ${data.minRatings} оценок · жанры ${percent(1-data.ratingWeight)}, рейтинг ${percent(data.ratingWeight)}`;
+const largest = data.groups[0].count;
+const singletons = data.groups.filter(group => group.count === 1).length;
+const cut = data.distanceThreshold === null ? "Фиксированное число кластеров" : `Максимальное расстояние внутри кластера: ${fmt(data.distanceThreshold)}`;
+get("cluster-details").textContent = `${cut} · Самая большая группа: ${fmt(largest)} · Группы из одного фильма: ${fmt(singletons)}`;
+
+function row(table, cells, tag="td") {
+  const tr = table.insertRow();
+  return cells.map(text => {
+    const cell = document.createElement(tag);
+    cell.textContent = text;
+    if (tag === "th") cell.scope = "col";
+    tr.append(cell);
+    return cell;
+  });
+}
+row(get("clusters"), ["Кластер","Фильмов","Средняя оценка", ...data.genres], "th");
+for (const group of data.groups) {
+  const [name, , , ...shares] = row(get("clusters"), ["", fmt(group.count), fmt(group.rating), ...group.genreShare.map(percent)]);
+  if (group.count < 10) {
+    name.parentElement.dataset.small = "";
+    name.parentElement.hidden = true;
+  }
+  const button = document.createElement("button");
+  button.textContent = `${group.id}. ${group.mainGenres.join(" / ")}`;
+  button.setAttribute("aria-pressed", "false");
+  button.dataset.cluster = group.id;
+  button.style.borderColor = color(group.id);
+  button.addEventListener("click", () => selectCluster(group.id));
+  name.append(button);
+  shares.forEach((cell, index) => {
+    cell.className = "heat";
+    cell.style.background = `rgba(8,108,103,${0.37 * group.genreShare[index]})`;
+  });
+}
+get("show-small").addEventListener("change", event => {
+  document.querySelectorAll("tr[data-small]").forEach(row => { row.hidden = !event.target.checked; });
+});
+
+function selectCluster(id) {
+  cluster = id;
+  get("query").value = "";
+  document.querySelectorAll("button[data-cluster]").forEach(button => {
+    button.setAttribute("aria-pressed", String(Number(button.dataset.cluster) === id));
+  });
+  get("reset").setAttribute("aria-pressed", String(id === null));
+  refreshTitles();
+}
+
+function refreshTitles() {
+  const search = get("query").value.trim().toLowerCase();
+  const select = get("movie");
+  const previous = select.value;
+  const matches = sortedMovies.filter(movie =>
+    (cluster === null || movie.cluster === cluster) && movie.title.toLowerCase().includes(search)
+  );
+  select.replaceChildren(...matches.map(movie => new Option(movie.title, movie.id)));
+  select.disabled = matches.length === 0;
+  if (matches.some(movie => String(movie.id) === previous)) select.value = previous;
+  renderMovie();
+}
+
+function svgElement(tag, attributes, text) {
+  const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key,value] of Object.entries(attributes)) element.setAttribute(key, value);
+  if (text) element.textContent = text;
+  return element;
+}
+
+function renderMovie() {
+  const movie = byId.get(Number(get("movie").value));
+  const net = get("network");
+  const table = get("neighbors");
+  net.replaceChildren();
+  table.replaceChildren();
+  if (!movie) {
+    get("selection").textContent = "Фильмы не найдены.";
+    return;
+  }
+  const edges = data.graph[movie.id] || [];
+  const group = movie.cluster === null ? "вне кластеров" : `кластер ${movie.cluster}`;
+  get("selection").textContent = `${movie.title} · ${group} · ${fmt(movie.count)} оценок` +
+    (edges.length ? "" : ` · Нет соседей с lift > 1 и минимум ${data.minCommon} общими поклонниками.`);
+  if (!edges.length) return;
+  row(table, ["Фильм","Общих","Доля","Lift"], "th");
+  const x = 280, y = 182;
+  const nodes = edges.map((edge,index) => {
+    const angle = -Math.PI/2 + Math.PI*2*index/edges.length;
+    return {edge, movie:byId.get(edge.id), x:x+205*Math.cos(angle), y:y+143*Math.sin(angle)};
+  });
+  for (const node of nodes) {
+    net.append(svgElement("line", {x1:x,y1:y,x2:node.x,y2:node.y,stroke:"#8ca8a3","stroke-width":1+6*node.edge.share}));
+  }
+  net.append(svgElement("circle",{cx:x,cy:y,r:27,fill:color(movie.cluster)}));
+  net.append(svgElement("text",{x,y:y+5,"text-anchor":"middle",fill:"#fff"},"★"));
+  nodes.forEach((node,index) => {
+    const circle = svgElement("circle",{cx:node.x,cy:node.y,r:17,fill:color(node.movie.cluster)});
+    circle.append(svgElement("title",{},node.movie.title));
+    net.append(circle, svgElement("text",{x:node.x,y:node.y+5,"text-anchor":"middle",fill:"#fff"}, String(index+1)));
+    const [label] = row(table, ["",fmt(node.edge.common),percent(node.edge.share),fmt(node.edge.lift)]);
+    const button = document.createElement("button");
+    button.textContent = `${index+1}. ${node.movie.title}`;
+    button.addEventListener("click", () => {
+      get("query").value = "";
+      selectCluster(null);
+      get("movie").value = node.movie.id;
+      renderMovie();
+    });
+    label.append(button);
+  });
+}
+
+get("movie").addEventListener("change", renderMovie);
+get("query").addEventListener("input", refreshTitles);
+get("reset").addEventListener("click", () => selectCluster(null));
+refreshTitles();
+</script>
+</body>
+</html>
